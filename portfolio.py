@@ -40,6 +40,7 @@ from core import (
     validate_ticker,
     weighted_avg_correlation,
     portfolio_risk,
+    redundancy_ranking,
 )
 
 st.set_page_config(page_title="Portfolio Correlation", layout="wide")
@@ -730,3 +731,100 @@ if pairs:
         st.caption("Highlighted pairs include a simulated (`SIM:`) position.")
     st.dataframe(styler, hide_index=True, use_container_width=True,
                  height=_table_height(len(pdf)))
+
+# ── Redundancy ranking: which holdings add least to a balanced portfolio ──────
+st.divider()
+st.subheader("Most-redundant holdings")
+st.caption(
+    "Which positions add **least** to a balanced, uncorrelated portfolio — the "
+    "first candidates to trim. The headline rank is **#2**: how much the "
+    "portfolio's diversification ratio would change if you dropped each holding. "
+    "The other columns are complementary cross-checks. Every column is oriented "
+    "so **higher = more redundant**."
+)
+
+with st.expander("ℹ️ How to read these columns"):
+    st.markdown(
+        """
+All six measures point the same way — **higher means the holding is more
+redundant** (adds less diversification).
+
+- **Δ Div (actual)** — *the headline #2 metric.* Leave-one-out change in the
+  portfolio's **diversification ratio** at your real value weights: how much the
+  ratio would move if you sold this position and re-weighted the rest. A
+  **positive** value means dropping it would *raise* diversification — it's a
+  drag. **Negative** means it's genuinely pulling your risk down; a keeper.
+- **Δ Div (equal)** — the same leave-one-out but with every holding equally
+  weighted, so it shows the stock's *intrinsic* redundancy regardless of how
+  much you happen to own. A position can look harmless under *actual* weights
+  purely because it's small, yet be a near-duplicate here.
+- **Avg ρ** (#1) — its average pairwise correlation with every other holding.
+- **R² vs rest** (#3) — how well its returns are explained by a combination of
+  *all* the other holdings (adjusted R²). Near 1 ⇒ you could more or less
+  replicate it from what you already own. Blank if there isn't enough history
+  (needs more observations than you have holdings).
+- **Risk contrib %** (#4) — its share of total portfolio variance at actual
+  weights (the column sums to ≈100%). Large relative to its weight ⇒ it drives
+  risk in a direction you're already exposed to.
+- **Common factor %** (#5) — the share of its movement explained by the
+  dominant common factor (the first principal component — the "market" of your
+  book). High ⇒ it rides the same shared factor as everything else; a genuinely
+  independent name reads low here no matter how volatile it is.
+
+**Δ Div (actual)** and **Δ Div (equal)** are the only measures that depend on
+position size; the rest are weight-independent (or, for risk contribution,
+inherently a decomposition of your actual portfolio).
+        """
+    )
+
+red = redundancy_ranking(returns, weights, ppy)
+if red.empty:
+    st.info("Need at least three positions with sufficient history to rank redundancy.")
+else:
+    rdisp = pd.DataFrame({
+        "Name": [name_by_sym.get(s, s) for s in red.index],
+        "Ticker": [yahoo_by_sym.get(s, s) for s in red.index],
+        "Δ Div (actual)": red["delta_div_actual"].to_numpy(),
+        "Δ Div (equal)": red["delta_div_equal"].to_numpy(),
+        "Avg ρ": red["avg_corr"].to_numpy(),
+        "R² vs rest": red["r2"].to_numpy(),
+        "Risk contrib %": (red["risk_contrib"] * 100).to_numpy(),
+        "Common factor %": (red["common_factor"] * 100).to_numpy(),
+    })
+    rdisp.insert(0, "Rank", range(1, len(rdisp) + 1))
+
+    # Diverging background for the headline column: +ve (redundant) → red,
+    # −ve (diversifying) → green, 0 → white, scaled by the column's max |Δ|.
+    _vmax = float(rdisp["Δ Div (actual)"].abs().max() or 0.0)
+
+    def _redund_bg(v) -> str:
+        if pd.isna(v) or _vmax <= 0:
+            return ""
+        t = max(-1.0, min(1.0, float(v) / _vmax))
+        white, red_c, green_c = (255, 255, 255), (215, 48, 39), (26, 152, 80)
+        end = red_c if t >= 0 else green_c
+        t = abs(t)
+        r = int(white[0] + (end[0] - white[0]) * t)
+        g = int(white[1] + (end[1] - white[1]) * t)
+        b = int(white[2] + (end[2] - white[2]) * t)
+        return f"background-color: rgb({r},{g},{b}); color: black"
+
+    rstyler = rdisp.style.format(
+        {
+            "Δ Div (actual)": "{:+.3f}",
+            "Δ Div (equal)": "{:+.3f}",
+            "Avg ρ": "{:+.2f}",
+            "R² vs rest": "{:.2f}",
+            "Risk contrib %": "{:.1f}%",
+            "Common factor %": "{:.0f}%",
+        },
+        na_rep="—",
+    ).map(_redund_bg, subset=["Δ Div (actual)"])
+
+    st.dataframe(rstyler, hide_index=True, use_container_width=True,
+                 height=_table_height(len(rdisp)))
+    st.caption(
+        "Red = dropping it would improve diversification (redundant); "
+        "green = it is actively diversifying your portfolio. "
+        f"Covers the {len(survivors)} positions with enough history."
+    )

@@ -16,6 +16,7 @@ from config import (
     TBL_WATCHLISTS, TBL_ITEMS, TBL_STOCK_TAGS, TBL_STOCK_LEVELS,
     TBL_STOCK_NOTES, TBL_LEVEL_TYPES, TBL_TICKER_NAMES,
     TBL_PERF_PRESETS, TBL_FILTER_PRESETS, TBL_TAG_GROUPS, TBL_TAG_GROUP_MAP,
+    TBL_TAG_META,
     TBL_LEVEL_ALERT_DISMISS,
     SEQ_WATCHLISTS, SEQ_ITEMS, SEQ_STOCK_LEVELS,
     DEFAULT_WATCHLISTS, TAGS, LEVEL_TYPES,
@@ -223,6 +224,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS {TBL_TAG_GROUP_MAP} (
                 tag        TEXT PRIMARY KEY,
                 group_name TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {TBL_TAG_META} (
+                tag   TEXT PRIMARY KEY,
+                color TEXT
             )
             """
         )
@@ -639,6 +648,59 @@ def set_tag_group(tag: str, group_name: str | None):
             )
 
 
+def get_tag_colors() -> dict[str, str]:
+    """Returns {tag: hex_color} for all tags that have a color assigned."""
+    with get_conn() as conn:
+        return dict(
+            conn.execute(
+                f"SELECT tag, color FROM {TBL_TAG_META} WHERE color IS NOT NULL"
+            ).fetchall()
+        )
+
+
+def set_tag_color(tag: str, color: str | None):
+    """Upsert the hex color for a tag; None/empty removes it."""
+    color = (color or "").strip() or None
+    with get_conn() as conn:
+        conn.execute(f"DELETE FROM {TBL_TAG_META} WHERE tag = ?", [tag])
+        if color:
+            conn.execute(
+                f"INSERT INTO {TBL_TAG_META} (tag, color) VALUES (?, ?)", [tag, color]
+            )
+
+
+def rename_tag(old: str, new: str) -> bool:
+    """Rename a tag everywhere it is used. Returns False if the new name already exists."""
+    new = (new or "").strip()
+    if not new or new == old:
+        return False
+    with get_conn() as conn:
+        already = conn.execute(
+            f"SELECT 1 FROM {TBL_STOCK_TAGS} WHERE tag = ? LIMIT 1", [new]
+        ).fetchone()
+        if already:
+            return False
+        conn.execute(f"UPDATE {TBL_STOCK_TAGS} SET tag = ? WHERE tag = ?", [new, old])
+        conn.execute(f"UPDATE {TBL_TAG_GROUP_MAP} SET tag = ? WHERE tag = ?", [new, old])
+        row = conn.execute(
+            f"SELECT color FROM {TBL_TAG_META} WHERE tag = ?", [old]
+        ).fetchone()
+        conn.execute(f"DELETE FROM {TBL_TAG_META} WHERE tag = ?", [old])
+        if row and row[0]:
+            conn.execute(
+                f"INSERT INTO {TBL_TAG_META} (tag, color) VALUES (?, ?)", [new, row[0]]
+            )
+    return True
+
+
+def delete_tag(tag: str):
+    """Remove a tag from all stocks and from every metadata table."""
+    with get_conn() as conn:
+        conn.execute(f"DELETE FROM {TBL_STOCK_TAGS}    WHERE tag = ?", [tag])
+        conn.execute(f"DELETE FROM {TBL_TAG_GROUP_MAP} WHERE tag = ?", [tag])
+        conn.execute(f"DELETE FROM {TBL_TAG_META}      WHERE tag = ?", [tag])
+
+
 def get_ticker_meta() -> dict[str, tuple]:
     """All stored metadata keyed by ticker: (name, exchange, currency). Populated by
     the Names editor and/or the populate_names.py enrichment script. The app reads
@@ -1028,8 +1090,41 @@ STATUS_ICONS = {"active": "🟢", "target": "🎯", "info": "ℹ️"}
 STATUS_OPTIONS = ["target", "active", "info"]
 
 
+_COLOR_PALETTE: list[tuple[tuple[int, int, int], str]] = [
+    ((220,  38,  38), "🔴"),
+    ((234,  88,  12), "🟠"),
+    ((202, 138,   4), "🟡"),
+    (( 22, 163,  74), "🟢"),
+    (( 37,  99, 235), "🔵"),
+    ((147,  51, 234), "🟣"),
+    ((120,  53,  15), "🟤"),
+]
+
+
+def _color_to_emoji(hex_color: str) -> str:
+    """Map a hex color string to the nearest palette emoji for inline table display."""
+    if not hex_color or len(hex_color) < 7:
+        return ""
+    try:
+        r = int(hex_color[1:3], 16)
+        g = int(hex_color[3:5], 16)
+        b = int(hex_color[5:7], 16)
+    except ValueError:
+        return ""
+    brightness = 0.299 * r + 0.587 * g + 0.114 * b
+    if brightness < 40:
+        return "⚫"
+    best, min_dist = "🔵", float("inf")
+    for (cr, cg, cb), emoji in _COLOR_PALETTE:
+        d = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+        if d < min_dist:
+            min_dist, best = d, emoji
+    return best
+
+
 def render_quote_table(frame: pd.DataFrame, tags_map: dict[str, list[str]],
-                       type_map: dict[str, list[str]], detail: bool, key_suffix: str):
+                       type_map: dict[str, list[str]], detail: bool, key_suffix: str,
+                       tag_colors: dict[str, str] | None = None):
     """Render a quote table. Desktop shows all columns; mobile shows Name + Change %
     (or all columns when `detail` is on). The two are shown/hidden via CSS."""
     display = frame.copy()
@@ -1041,7 +1136,12 @@ def render_quote_table(frame: pd.DataFrame, tags_map: dict[str, list[str]],
             STATUS_ICONS[s] for s in sorted(type_map.get(t, []), key=STATUS_OPTIONS.index)
         )
     )
-    display["Tags"] = display["Ticker"].map(lambda t: tags_map.get(t, []))
+    display["Tags"] = display["Ticker"].map(
+        lambda t: [
+            f"{_color_to_emoji(tag_colors[tag])} {tag}" if tag_colors and tag in tag_colors else tag
+            for tag in tags_map.get(t, [])
+        ]
+    )
     # Make the ticker itself the clickable link. The cell value is a TradingView URL;
     # we append the real Yahoo ticker as a harmless query param so the LinkColumn's
     # regex display_text can show it as the label (e.g. "AAPL", "SAP.DE"). Computed
@@ -1067,7 +1167,6 @@ def render_quote_table(frame: pd.DataFrame, tags_map: dict[str, list[str]],
         return f"color: {'#28a745' if v >= 0 else '#d9534f'}; font-weight: bold"
 
     def _stale_row(row):
-        # Look up freshness from the full frame by index so it works for any column subset
         bg = f"background-color: {STALE_BG}" if is_stale(display.loc[row.name, "Last Update"]) else ""
         return [bg] * len(row)
 
@@ -1099,6 +1198,7 @@ def render_quote_table(frame: pd.DataFrame, tags_map: dict[str, list[str]],
         else:
             st.dataframe(_make_styled(["Name", "Change %"]), use_container_width=True,
                          height=height, hide_index=True)
+
 
 
 # ── Filter-preset session helpers ───────────────────────────────────────────────
@@ -1306,6 +1406,7 @@ def render_monitor(selected_list: str, watchlists: dict[str, list[str]]):
         group_by_tag = st.toggle("Group by tag", key=tag_key, on_change=_excl_tag)
 
     tags_map = get_tags_map()
+    tag_colors = get_tag_colors()
 
     # ticker → the status(es) of the watchlist(s) it belongs to (for the Type column)
     all_statuses = get_watchlist_statuses()
@@ -1374,7 +1475,7 @@ def render_monitor(selected_list: str, watchlists: dict[str, list[str]]):
                 if subset.empty:
                     continue
                 st.subheader(f"{STATUS_LABELS[status]}  ·  {len(subset)}")
-                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-type-{status}")
+                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-type-{status}", tag_colors=tag_colors)
         elif group_by_tag:
             # One table per tag. Which tags: the active filter, else every tag present.
             if tag_filter:
@@ -1390,14 +1491,14 @@ def render_monitor(selected_list: str, watchlists: dict[str, list[str]]):
                 if subset.empty:
                     continue
                 st.subheader(f"🏷️ {tag}  ·  {len(subset)}")
-                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-tag-{_safe(tag)}")
+                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-tag-{_safe(tag)}", tag_colors=tag_colors)
 
             # Stocks with no tags (only when not filtering by specific tags)
             if not tag_filter:
                 untagged = df[df["Ticker"].map(lambda t: not tags_map.get(t))]
                 if not untagged.empty:
                     st.subheader(f"Untagged  ·  {len(untagged)}")
-                    render_quote_table(untagged, tags_map, type_map, detail, f"{_safe(selected_list)}-untagged")
+                    render_quote_table(untagged, tags_map, type_map, detail, f"{_safe(selected_list)}-untagged", tag_colors=tag_colors)
         elif group_by_watchlist:
             # One table per watchlist. Which watchlists: the active filter, else all.
             group_wls = wl_filter if wl_filter else list(watchlists.keys())
@@ -1407,9 +1508,9 @@ def render_monitor(selected_list: str, watchlists: dict[str, list[str]]):
                     continue
                 icon = STATUS_ICONS.get(all_statuses.get(name, "target"), "🎯")
                 st.subheader(f"{icon} {name}  ·  {len(subset)}")
-                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-wl-{_safe(name)}")
+                render_quote_table(subset, tags_map, type_map, detail, f"{_safe(selected_list)}-wl-{_safe(name)}", tag_colors=tag_colors)
         else:
-            render_quote_table(df, tags_map, type_map, detail, f"{_safe(selected_list)}-main")
+            render_quote_table(df, tags_map, type_map, detail, f"{_safe(selected_list)}-main", tag_colors=tag_colors)
 
     with col_news:
         with st.spinner("Fetching news…"):
@@ -1441,8 +1542,8 @@ def render_monitor(selected_list: str, watchlists: dict[str, list[str]]):
 def render_edit_screen(watchlists: dict[str, list[str]]):
     st.title("Edit watchlists")
 
-    tab_create, tab_rename, tab_reorder, tab_add, tab_status, tab_tags, tab_tag_groups, tab_names, tab_del_item, tab_del_list = st.tabs(
-        ["Create list", "Rename list", "Reorder", "Add stock", "Set status", "Tags", "Tag Groups", "Names", "Remove stock", "Delete list"]
+    tab_create, tab_rename, tab_reorder, tab_add, tab_status, tab_tag_edit, tab_tag_assign, tab_tag_groups, tab_names, tab_del_item, tab_del_list = st.tabs(
+        ["Create list", "Rename list", "Reorder", "Add stock", "Set status", "Tags", "Tag assignments", "Tag Groups", "Names", "Remove stock", "Delete list"]
     )
 
     # ── Create a new watchlist ─────────────────────────────────────────────────
@@ -1599,8 +1700,72 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                 st.success(f"“{s_list}” marked as {STATUS_LABELS[new_status]}.")
                 st.rerun()
 
+    # ── Edit tags: rename, color, delete ──────────────────────────────────────
+    with tab_tag_edit:
+        all_tag_list_edit = get_all_tags()
+        if not all_tag_list_edit:
+            st.info("No tags defined yet. Assign tags to stocks first.")
+        else:
+            tc = get_tag_colors()
+            sel_tag = st.selectbox("Tag", all_tag_list_edit, key="tag_edit_sel")
+            c_name, c_color = st.columns([3, 1])
+            with c_name:
+                new_tag_name = st.text_input(
+                    "Name", value=sel_tag, key=f"tag_edit_name::{sel_tag}",
+                )
+            with c_color:
+                cur_color = tc.get(sel_tag, "#4a90d9")
+                new_tag_color = st.color_picker(
+                    "Color", value=cur_color, key=f"tag_edit_color::{sel_tag}",
+                )
+
+            c_save, c_clear, c_del, _ = st.columns([1, 1.2, 1, 2])
+            with c_save:
+                if st.button("Save", type="primary", key="tag_edit_save"):
+                    saved = False
+                    if new_tag_color != tc.get(sel_tag):
+                        set_tag_color(sel_tag, new_tag_color)
+                        saved = True
+                    name_clean = new_tag_name.strip()
+                    if name_clean and name_clean != sel_tag:
+                        if rename_tag(sel_tag, name_clean):
+                            st.success(f"Renamed \"{sel_tag}\" → \"{name_clean}\".")
+                            saved = True
+                        else:
+                            st.error(f"Tag \"{name_clean}\" already exists.")
+                    if saved:
+                        st.cache_data.clear()
+                        st.rerun()
+                    elif new_tag_name.strip() == sel_tag:
+                        st.success("Saved.")
+            with c_clear:
+                if st.button("Remove color", key="tag_edit_clear",
+                             disabled=sel_tag not in tc,
+                             help="Remove the colour assignment for this tag"):
+                    set_tag_color(sel_tag, None)
+                    st.cache_data.clear()
+                    st.rerun()
+            with c_del:
+                if st.button("Delete tag", key="tag_edit_del"):
+                    st.session_state["_tag_del_pending"] = sel_tag
+            if st.session_state.get("_tag_del_pending") == sel_tag:
+                st.warning(
+                    f"Delete **{sel_tag}** from all stocks? This cannot be undone."
+                )
+                cy, cn = st.columns(2)
+                with cy:
+                    if st.button("Yes, delete", type="primary", key="tag_edit_del_yes"):
+                        delete_tag(sel_tag)
+                        st.session_state.pop("_tag_del_pending", None)
+                        st.cache_data.clear()
+                        st.rerun()
+                with cn:
+                    if st.button("Cancel", key="tag_edit_del_no"):
+                        st.session_state.pop("_tag_del_pending", None)
+                        st.rerun()
+
     # ── Assign tags to a stock ─────────────────────────────────────────────────
-    with tab_tags:
+    with tab_tag_assign:
         non_empty = {k: v for k, v in watchlists.items() if v}
         if not non_empty:
             st.info("No stocks to tag.")

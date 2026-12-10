@@ -5,6 +5,9 @@
 # Private portfolio data — stays local, never committed
 portfolio_data/
 
+_test_playground/
+_test_playground.ipynb
+
 # Local databases (the app uses MotherDuck now; these are local leftovers)
 *.duckdb
 *.db
