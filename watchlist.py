@@ -826,6 +826,16 @@ st.markdown(
         [class*="st-key-tbldetail"] { display: block !important; }
         /* Tighter stacking between columns (e.g. losers/winners boxes) on phones */
         [data-testid="stHorizontalBlock"] { gap: 0.2rem !important; }
+        /* Level charts: monthly / weekly / daily stacked full width */
+        [class*="st-key-lvlcharts_"] [data-testid="stHorizontalBlock"] {
+            flex-direction: column !important;
+            flex-wrap: nowrap !important;
+        }
+        [class*="st-key-lvlcharts_"] [data-testid="stColumn"] {
+            width: 100% !important;
+            min-width: 100% !important;
+            flex: 1 1 100% !important;
+        }
     }
     /* Text / number inputs: white background for contrast */
     [data-testid="stTextInput"] input,
@@ -3542,12 +3552,13 @@ def _render_level_chart_figs(ticker: str, levels: list[dict], key_prefix: str = 
         + "Y-axis is log-scaled; drag to zoom."
     )
     m_fig, w_fig, d_fig = figs
-    c1, c2 = st.columns(2)
-    with c1:
-        st.plotly_chart(m_fig, use_container_width=True, key=f"{key_prefix}m_{ticker}")
-    with c2:
-        st.plotly_chart(w_fig, use_container_width=True, key=f"{key_prefix}w_{ticker}")
-    st.plotly_chart(d_fig, use_container_width=True, key=f"{key_prefix}d_{ticker}")
+    with st.container(key=f"lvlcharts_{key_prefix}{_slug(ticker)}"):
+        c1, c2 = st.columns(2)
+        with c1:
+            st.plotly_chart(m_fig, width="stretch", key=f"{key_prefix}m_{ticker}")
+        with c2:
+            st.plotly_chart(w_fig, width="stretch", key=f"{key_prefix}w_{ticker}")
+        st.plotly_chart(d_fig, width="stretch", key=f"{key_prefix}d_{ticker}")
 
 
 def _render_level_charts(ticker: str, name: str, levels: list[dict]):
