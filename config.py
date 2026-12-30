@@ -25,12 +25,15 @@ TBL_TAG_GROUPS     = "tag_groups"
 TBL_TAG_GROUP_MAP  = "tag_group_map"
 TBL_TAG_META       = "tag_meta"
 TBL_LEVEL_ALERT_DISMISS = "level_alert_dismiss"
+TBL_LEVEL_ALERT_EVENTS  = "level_alert_events"   # history of intraday alerts (check_alerts.py)
+TBL_LEVEL_ALERT_STATE   = "level_alert_state"    # last processed bar per ticker
 TBL_STOCK_MASTER   = "master_symbols"
 
 # ── Sequence names ────────────────────────────────────────────────────────────
 SEQ_WATCHLISTS   = "seq_watchlists"
 SEQ_ITEMS        = "seq_items"
 SEQ_STOCK_LEVELS = "seq_stock_levels"
+SEQ_LEVEL_ALERT_EVENTS = "seq_level_alert_events"
 
 # ── Seed / default data ───────────────────────────────────────────────────────
 # Loaded into the DB on first run when the tables are empty.

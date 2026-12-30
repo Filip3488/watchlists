@@ -8,10 +8,11 @@ import html
 import json
 import functools
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from populate_names import enrich as enrich_ticker_meta
+from levels_core import scan_crossings, ensure_alert_schema
 from config import (
     DB_ENV_KEY, DB_DEFAULT, TOKEN_ENV_KEY,
     TBL_WATCHLISTS, TBL_ITEMS, TBL_STOCK_TAGS, TBL_STOCK_LEVELS,
@@ -19,6 +20,7 @@ from config import (
     TBL_PERF_PRESETS, TBL_FILTER_PRESETS, TBL_TAG_GROUPS, TBL_TAG_GROUP_MAP,
     TBL_TAG_META,
     TBL_LEVEL_ALERT_DISMISS,
+    TBL_LEVEL_ALERT_EVENTS, TBL_LEVEL_ALERT_STATE,
     SEQ_WATCHLISTS, SEQ_ITEMS, SEQ_STOCK_LEVELS,
     DEFAULT_WATCHLISTS, TAGS, LEVEL_TYPES,
 )
@@ -266,6 +268,7 @@ def init_db():
         )
 
         # Seed defaults only if the DB is empty
+        ensure_alert_schema(conn)
         empty = conn.execute(f"SELECT COUNT(*) FROM {TBL_WATCHLISTS}").fetchone()[0] == 0
         if empty:
             for pos, (name, tickers) in enumerate(DEFAULT_WATCHLISTS.items()):
@@ -460,18 +463,29 @@ def get_levels_map() -> dict[str, list[dict]]:
 
 @_db_write
 def replace_levels(ticker: str, levels: list[dict]):
-    """Replace the full set of price levels for a ticker."""
+    """Make the stored levels of a ticker match ``levels``. Rows carrying the "id"
+    of an existing level are updated in place, so level IDs stay stable (alert
+    history and dismissals reference them); rows without one are inserted, and
+    stored levels missing from the list are deleted."""
     with get_conn() as conn:
-        conn.execute(f"DELETE FROM {TBL_STOCK_LEVELS} WHERE ticker = ?", [ticker])
-        if levels:
-            conn.executemany(
-                f"INSERT INTO {TBL_STOCK_LEVELS} (ticker, price, level_type, note) "
-                "VALUES (?, ?, ?, ?)",
-                [
-                    (ticker, lv["price"], lv["level_type"], lv.get("note") or None)
-                    for lv in levels
-                ],
-            )
+        existing = {r[0] for r in conn.execute(
+            f"SELECT id FROM {TBL_STOCK_LEVELS} WHERE ticker = ?", [ticker]
+        ).fetchall()}
+        keep = {lv["id"] for lv in levels if lv.get("id") in existing}
+        for lid in existing - keep:
+            conn.execute(f"DELETE FROM {TBL_STOCK_LEVELS} WHERE id = ?", [lid])
+        for lv in levels:
+            vals = [lv["price"], lv["level_type"], lv.get("note") or None]
+            if lv.get("id") in keep:
+                conn.execute(
+                    f"UPDATE {TBL_STOCK_LEVELS} SET price = ?, level_type = ?, note = ? "
+                    "WHERE id = ?", [*vals, lv["id"]],
+                )
+            else:
+                conn.execute(
+                    f"INSERT INTO {TBL_STOCK_LEVELS} (ticker, price, level_type, note) "
+                    "VALUES (?, ?, ?, ?)", [ticker, *vals],
+                )
 
 
 # ── Level-crossing alerts ─────────────────────────────────────────────────────
@@ -516,7 +530,7 @@ def compute_level_crossings(levels_map: dict[str, list[dict]],
                             ohlc: dict[str, pd.DataFrame],
                             lookback: int = ALERT_LOOKBACK_DAYS) -> list[dict]:
     """All level crossings within the last ``lookback`` trading days (every
-    qualifying day, not collapsed). See the module note above for the rule."""
+    qualifying day, not collapsed). Rule: levels_core.scan_crossings."""
     out: list[dict] = []
     for t, lvls in levels_map.items():
         df = ohlc.get(t)
@@ -525,27 +539,35 @@ def compute_level_crossings(levels_map: dict[str, list[dict]],
         win = df.tail(lookback + 1)   # +1 so the first in-window day has a prev close
         if len(win) < 2:
             continue
-        closes = win["Close"].to_numpy(dtype=float)
-        highs = win["High"].to_numpy(dtype=float)
-        lows = win["Low"].to_numpy(dtype=float)
-        dates = [d.strftime("%Y-%m-%d") for d in win.index]
-        for lv in lvls:
-            L = float(lv["price"])
-            for i in range(1, len(win)):
-                pc = closes[i - 1]
-                if min(pc, lows[i]) <= L <= max(pc, highs[i]):
-                    if pc < L:
-                        direction = "up"
-                    elif pc > L:
-                        direction = "down"
-                    else:
-                        direction = "up" if closes[i] >= L else "down"
-                    out.append({
-                        "level_id": lv["id"], "ticker": t, "price": L,
-                        "level_type": lv["level_type"], "note": lv.get("note", ""),
-                        "date": dates[i], "direction": direction, "close": closes[i],
-                    })
+        for c in scan_crossings(lvls, win.iloc[1:], float(win["Close"].iloc[0])):
+            lv = c["level"]
+            out.append({
+                "level_id": lv["id"], "ticker": t, "price": float(lv["price"]),
+                "level_type": lv["level_type"], "note": lv.get("note", ""),
+                "date": c["ts"].strftime("%Y-%m-%d"), "direction": c["direction"],
+                "close": c["close"],
+            })
     return out
+
+
+@_db_read
+def get_alert_events(days: int) -> pd.DataFrame:
+    """Intraday alert history written by check_alerts.py (``days`` = 0 → all)."""
+    sql = (f"SELECT crossed_at, ticker, level_type, level_price, direction, bar_close, "
+           f"level_note, notified_at FROM {TBL_LEVEL_ALERT_EVENTS}")
+    params: list = []
+    if days:
+        sql += " WHERE crossed_at >= ?"
+        params.append(datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days))
+    with get_conn() as conn:
+        return conn.execute(sql + " ORDER BY crossed_at DESC", params).df()
+
+
+@_db_read
+def get_alert_last_check():
+    """When check_alerts.py last processed new bars (naive UTC), or None."""
+    with get_conn() as conn:
+        return conn.execute(f"SELECT MAX(updated_at) FROM {TBL_LEVEL_ALERT_STATE}").fetchone()[0]
 
 
 @_db_read
@@ -3601,7 +3623,7 @@ def _render_levels_grouped(name_map: dict[str, str]):
     notes_map = get_stock_notes_map()
     recorded = sorted(set(levels_map) | set(notes_map))
     if not recorded:
-        st.info("Nothing recorded yet. Add levels or a comment in the first tab.")
+        st.info("Nothing recorded yet. Add levels or a comment in the Create / edit tab.")
         return
     with st.spinner("Fetching current prices…"):
         quotes = fetch_quotes(recorded)
@@ -3676,6 +3698,63 @@ def _render_levels_grouped(name_map: dict[str, str]):
                                              key_prefix=f"{ent_key}_")
 
 
+def _render_alert_history(name_map: dict[str, str]):
+    """Intraday alerts recorded by check_alerts.py (GitHub Actions)."""
+    c_per, c_tkr, c_ref = st.columns([1.2, 3, 0.7], vertical_alignment="bottom")
+    days = c_per.selectbox(
+        "Period", [7, 30, 90, 365, 0], index=1, key="lvl_hist_days",
+        format_func=lambda d: "All" if d == 0 else f"Last {d} days",
+    )
+    if c_ref.button("↻ Reload", key="lvl_hist_reload", width="stretch",
+                    help="Fetch alerts recorded since the page was loaded"):
+        get_alert_events.clear()
+        get_alert_last_check.clear()
+    last = get_alert_last_check()
+    ev = get_alert_events(days)
+    sel = c_tkr.multiselect(
+        "Stocks", options=sorted(ev["ticker"].unique()) if not ev.empty else [],
+        placeholder="All stocks", key="lvl_hist_tickers",
+    )
+    if last is not None:
+        last_local = pd.Timestamp(last).tz_localize("UTC").tz_convert("Europe/Berlin")
+        st.caption(f"Last alert check: {last_local:%a %d.%m. %H:%M}. Times are German time.")
+    else:
+        st.caption("The alert check (check_alerts.py) hasn't run yet.")
+    if ev.empty:
+        st.info("No alerts recorded in this period.")
+        return
+    if sel:
+        ev = ev[ev["ticker"].isin(sel)]
+
+    def _local(col):
+        return pd.to_datetime(col).dt.tz_localize("UTC").dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
+
+    view = pd.DataFrame({
+        "Crossed": _local(ev["crossed_at"]),
+        "Ticker": ev["ticker"],
+        "Name": ev["ticker"].map(lambda t: name_map.get(t, t)),
+        "Type": ev["level_type"],
+        "Level": ev["level_price"],
+        "Direction": ev["direction"].map({"up": "▲ up", "down": "▼ down"}),
+        "Close": ev["bar_close"],
+        "Note": ev["level_note"].fillna(""),
+        "Notified": _local(ev["notified_at"]),
+    })
+    st.dataframe(
+        view, hide_index=True, width="stretch",
+        column_config={
+            "Crossed": st.column_config.DatetimeColumn("Crossed", format="ddd DD.MM.YY HH:mm"),
+            "Level": st.column_config.NumberColumn("Level", format="%.2f"),
+            "Close": st.column_config.NumberColumn("Close", format="%.2f",
+                                                   help="Close of the 5-minute bar that crossed"),
+            "Notified": st.column_config.DatetimeColumn(
+                "Notified", format="DD.MM. HH:mm", help="Empty = push not sent yet"),
+        },
+    )
+    st.caption(f"{len(view)} alert(s). One alert per level per day; the 5-minute bar "
+               "touched or crossed the level coming from the previous close.")
+
+
 # ── Stock levels page ────────────────────────────────────────────────────────
 def render_levels_page():
     # Handle a "dismiss" link click from the alerts table (same-tab navigation
@@ -3704,8 +3783,8 @@ def render_levels_page():
         return
     name_map = {t: name for t, name in rows}
 
-    tab_edit, tab_overview, tab_grouped, tab_types = st.tabs(
-        ["✏️ Create / edit", "📋 Overview", "🗂️ Overview (grouped)", "⚙️ Types"]
+    tab_grouped, tab_overview, tab_history, tab_edit, tab_types = st.tabs(
+        ["🗂️ Overview (grouped)", "📋 Overview", "🔔 Alert history", "✏️ Create / edit", "⚙️ Types"]
     )
 
     # ── Create / edit a single stock ──────────────────────────────────────────
@@ -3739,6 +3818,7 @@ def render_levels_page():
         default_type = type_options[0] if type_options else "Support"
         editor_df = pd.DataFrame(
             {
+                "id": pd.Series([lv["id"] for lv in levels], dtype="Int64"),
                 "Price": pd.Series([lv["price"] for lv in levels], dtype="float64"),
                 "Type": pd.Series([lv["level_type"] for lv in levels], dtype="object"),
                 "Note": pd.Series([lv["note"] for lv in levels], dtype="object"),
@@ -3750,6 +3830,7 @@ def render_levels_page():
             hide_index=True,
             use_container_width=True,
             column_config={
+                "id": None,  # hidden; lets the save keep IDs of unchanged rows
                 "Price": st.column_config.NumberColumn(
                     "Price", format="%.2f", required=True, min_value=0.0
                 ),
@@ -3770,6 +3851,7 @@ def render_levels_page():
                     continue
                 new_levels.append(
                     {
+                        "id": None if pd.isna(r["id"]) else int(r["id"]),
                         "price": float(price),
                         "level_type": r["Type"] or default_type,
                         "note": (r["Note"] or "").strip(),
@@ -3788,7 +3870,7 @@ def render_levels_page():
         notes_map = get_stock_notes_map()
         recorded = sorted(set(levels_map) | set(notes_map))
         if not recorded:
-            st.info("Nothing recorded yet. Add levels or a comment in the other tab.")
+            st.info("Nothing recorded yet. Add levels or a comment in the Create / edit tab.")
         else:
             with st.spinner("Fetching current prices…"):
                 quotes = fetch_quotes(recorded)
@@ -3994,6 +4076,9 @@ def render_levels_page():
 
     with tab_grouped:
         _render_levels_grouped(name_map)
+
+    with tab_history:
+        _render_alert_history(name_map)
 
     # ── Maintain the level types ───────────────────────────────────────────────
     with tab_types:
