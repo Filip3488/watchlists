@@ -1,12 +1,12 @@
 """Intraday level-crossing alerts: run every ~15 min (GitHub Actions, triggered
 by cron-job.org). Each run scans the 5-minute bars completed since the previous
-run, records new crossings in the alert history and pushes one ntfy message.
+run, records new crossings in the alert history and sends one Telegram message.
 
     python check_alerts.py --dry-run   # print what would be alerted; no writes, no push
     python check_alerts.py             # record + notify
 
-Environment: MOTHERDUCK_TOKEN (and optionally DB_NAME), NTFY_TOPIC, optional
-NTFY_SERVER (default https://ntfy.sh) and NTFY_TOKEN. Locally they come from .env.
+Environment: MOTHERDUCK_TOKEN (and optionally DB_NAME), TELEGRAM_BOT_TOKEN and
+TELEGRAM_CHAT_ID. Locally they come from .env.
 
 Per ticker, the state table holds the last processed bar and its close. A run
 compares against that, not against "15 minutes ago", so delayed or skipped runs
@@ -18,6 +18,7 @@ retried on the next run.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import sys
@@ -175,14 +176,20 @@ def format_message(events: list[dict]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+TELEGRAM_LIMIT = 4096   # max characters per message
+
+
 def notify(title: str, message: str) -> None:
-    server = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
-    payload = {"topic": os.environ["NTFY_TOPIC"], "title": title, "message": message,
-               "tags": ["chart_with_upwards_trend"]}
-    headers = {"Content-Type": "application/json"}
-    if os.environ.get("NTFY_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ['NTFY_TOKEN']}"
-    req = urllib.request.Request(server, data=json.dumps(payload).encode(), headers=headers)
+    """Send one Telegram message; raises on failure so events stay pending."""
+    text = f"<b>{html.escape(title)}</b>\n{html.escape(message)}"
+    if len(text) > TELEGRAM_LIMIT:
+        text = text[: TELEGRAM_LIMIT - 1].rsplit("\n", 1)[0] + "\n…"
+    payload = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text,
+               "parse_mode": "HTML", "disable_web_page_preview": True}
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"},
+    )
     with urllib.request.urlopen(req, timeout=20) as resp:
         resp.read()
 
@@ -250,14 +257,14 @@ def main() -> int:
     pending = pending_events(conn, now_utc)
     if not pending:
         return 0
-    if not os.environ.get("NTFY_TOPIC"):
-        print(f"NTFY_TOPIC not set — {len(pending)} event(s) left un-notified.")
+    if not (os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")):
+        print(f"TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set — {len(pending)} event(s) left un-notified.")
         return 0
     notify(*format_message(pending))
     conn.execute(
         f"UPDATE {TBL_LEVEL_ALERT_EVENTS} SET notified_at = ? WHERE id IN "
         f"({', '.join('?' * len(pending))})", [now_utc, *[e["id"] for e in pending]])
-    print(f"Notified {len(pending)} event(s) via ntfy.")
+    print(f"Notified {len(pending)} event(s) via Telegram.")
     return 0
 
 
