@@ -6,6 +6,7 @@ import os
 import re
 import html
 import json
+import functools
 from pathlib import Path
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -84,6 +85,34 @@ def get_conn() -> duckdb.DuckDBPyConnection:
     return _db().cursor()
 
 
+# Every rerun used to re-query MotherDuck over the network. Reads are cached;
+# any write clears only these DB caches (Yahoo price/chart caches survive).
+# The TTL picks up changes made outside the app (e.g. populate_names.py).
+_DB_READ_CACHES = []
+
+
+def _db_read(fn):
+    cached = st.cache_data(ttl=600, show_spinner=False)(fn)
+    _DB_READ_CACHES.append(cached)
+    return cached
+
+
+def invalidate_db_reads():
+    for f in _DB_READ_CACHES:
+        f.clear()
+
+
+def _db_write(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            invalidate_db_reads()
+    return wrapper
+
+
+@st.cache_resource(show_spinner=False)
 def init_db():
     with get_conn() as conn:
         conn.execute(f"CREATE SEQUENCE IF NOT EXISTS {SEQ_WATCHLISTS} START 1")
@@ -250,6 +279,7 @@ def init_db():
                 )
 
 
+@_db_read
 def get_watchlists() -> dict[str, list[str]]:
     with get_conn() as conn:
         rows = conn.execute(
@@ -268,6 +298,7 @@ def get_watchlists() -> dict[str, list[str]]:
     return result
 
 
+@_db_write
 def create_watchlist(name: str, status: str = "target") -> bool:
     try:
         with get_conn() as conn:
@@ -283,22 +314,26 @@ def create_watchlist(name: str, status: str = "target") -> bool:
         return False
 
 
+@_db_write
 def set_watchlist_order(names_in_order: list[str]):
     with get_conn() as conn:
         for pos, name in enumerate(names_in_order):
             conn.execute(f"UPDATE {TBL_WATCHLISTS} SET position = ? WHERE name = ?", [pos, name])
 
 
+@_db_read
 def get_watchlist_statuses() -> dict[str, str]:
     with get_conn() as conn:
         return dict(conn.execute(f"SELECT name, status FROM {TBL_WATCHLISTS}").fetchall())
 
 
+@_db_write
 def set_watchlist_status(name: str, status: str):
     with get_conn() as conn:
         conn.execute(f"UPDATE {TBL_WATCHLISTS} SET status = ? WHERE name = ?", [status, name])
 
 
+@_db_write
 def add_item(watchlist_name: str, ticker: str) -> bool:
     try:
         with get_conn() as conn:
@@ -315,6 +350,7 @@ def add_item(watchlist_name: str, ticker: str) -> bool:
         return False
 
 
+@_db_write
 def delete_watchlist(name: str):
     # DuckDB has no ON DELETE CASCADE, so remove child rows first
     with get_conn() as conn:
@@ -324,6 +360,7 @@ def delete_watchlist(name: str):
             conn.execute(f"DELETE FROM {TBL_WATCHLISTS} WHERE id = ?", [wl[0]])
 
 
+@_db_write
 def rename_watchlist(old_name: str, new_name: str) -> bool:
     try:
         with get_conn() as conn:
@@ -335,6 +372,7 @@ def rename_watchlist(old_name: str, new_name: str) -> bool:
         return False
 
 
+@_db_write
 def delete_item(watchlist_name: str, ticker: str):
     with get_conn() as conn:
         conn.execute(
@@ -347,6 +385,7 @@ def delete_item(watchlist_name: str, ticker: str):
         )
 
 
+@_db_read
 def get_tags_map() -> dict[str, list[str]]:
     with get_conn() as conn:
         rows = conn.execute(f"SELECT ticker, tag FROM {TBL_STOCK_TAGS} ORDER BY ticker, tag").fetchall()
@@ -356,6 +395,7 @@ def get_tags_map() -> dict[str, list[str]]:
     return result
 
 
+@_db_read
 def get_tags(ticker: str) -> list[str]:
     with get_conn() as conn:
         return [
@@ -366,6 +406,7 @@ def get_tags(ticker: str) -> list[str]:
         ]
 
 
+@_db_write
 def set_tags(ticker: str, tags: list[str]):
     """Replace the full set of tags for a ticker."""
     with get_conn() as conn:
@@ -377,6 +418,7 @@ def set_tags(ticker: str, tags: list[str]):
             )
 
 
+@_db_read
 def get_all_tags() -> list[str]:
     """All known tags: the predefined set plus any user-created ones in the DB."""
     with get_conn() as conn:
@@ -385,6 +427,7 @@ def get_all_tags() -> list[str]:
 
 
 # ── Stock price levels & per-stock notes ────────────────────────────────────────
+@_db_read
 def get_levels(ticker: str) -> list[dict]:
     """Price levels recorded for one ticker, ordered by price."""
     with get_conn() as conn:
@@ -399,6 +442,7 @@ def get_levels(ticker: str) -> list[dict]:
     ]
 
 
+@_db_read
 def get_levels_map() -> dict[str, list[dict]]:
     """All price levels grouped by ticker (for watchlist/monitor overlays)."""
     with get_conn() as conn:
@@ -414,6 +458,7 @@ def get_levels_map() -> dict[str, list[dict]]:
     return result
 
 
+@_db_write
 def replace_levels(ticker: str, levels: list[dict]):
     """Replace the full set of price levels for a ticker."""
     with get_conn() as conn:
@@ -503,6 +548,7 @@ def compute_level_crossings(levels_map: dict[str, list[dict]],
     return out
 
 
+@_db_read
 def get_dismissed_alerts() -> set[tuple[int, str]]:
     """The (level_id, cross_date) pairs the user has dismissed."""
     with get_conn() as conn:
@@ -512,6 +558,7 @@ def get_dismissed_alerts() -> set[tuple[int, str]]:
     return {(int(r[0]), str(r[1])) for r in rows}
 
 
+@_db_write
 def dismiss_alerts(pairs: list[tuple[int, str]]):
     """Mark (level_id, cross_date) crossings as dismissed. Idempotent."""
     pairs = list(pairs)
@@ -543,6 +590,7 @@ def clean_dismissals(valid_level_ids: set[int], window_start: str):
             conn.execute(f"DELETE FROM {TBL_LEVEL_ALERT_DISMISS}")
 
 
+@_db_read
 def get_stock_note(ticker: str) -> str:
     """The free-text general comment for a ticker ("" if none)."""
     with get_conn() as conn:
@@ -552,6 +600,7 @@ def get_stock_note(ticker: str) -> str:
     return (row[0] if row else "") or ""
 
 
+@_db_read
 def get_stock_notes_map() -> dict[str, str]:
     """All per-stock general comments keyed by ticker (blank notes excluded)."""
     with get_conn() as conn:
@@ -561,6 +610,7 @@ def get_stock_notes_map() -> dict[str, str]:
     return {t: n for t, n in rows if (n or "").strip()}
 
 
+@_db_read
 def get_level_types() -> list[str]:
     """The user-maintained list of level types (falls back to defaults if empty)."""
     with get_conn() as conn:
@@ -570,6 +620,7 @@ def get_level_types() -> list[str]:
     return [r[0] for r in rows] or list(LEVEL_TYPES)
 
 
+@_db_write
 def set_level_types(names: list[str]):
     """Replace the full set of level types, preserving the given order."""
     seen, ordered = set(), []
@@ -587,6 +638,7 @@ def set_level_types(names: list[str]):
             )
 
 
+@_db_write
 def set_stock_note(ticker: str, note: str):
     """Upsert the general comment for a ticker; blank removes it."""
     note = (note or "").strip()
@@ -598,6 +650,7 @@ def set_stock_note(ticker: str, note: str):
             )
 
 
+@_db_read
 def get_tag_groups() -> list[str]:
     with get_conn() as conn:
         return [r[0] for r in conn.execute(
@@ -605,6 +658,7 @@ def get_tag_groups() -> list[str]:
         ).fetchall()]
 
 
+@_db_write
 def create_tag_group(name: str) -> bool:
     try:
         with get_conn() as conn:
@@ -617,12 +671,14 @@ def create_tag_group(name: str) -> bool:
         return False
 
 
+@_db_write
 def delete_tag_group(name: str):
     with get_conn() as conn:
         conn.execute(f"DELETE FROM {TBL_TAG_GROUP_MAP} WHERE group_name = ?", [name])
         conn.execute(f"DELETE FROM {TBL_TAG_GROUPS} WHERE name = ?", [name])
 
 
+@_db_write
 def rename_tag_group(old: str, new: str) -> bool:
     try:
         with get_conn() as conn:
@@ -633,12 +689,14 @@ def rename_tag_group(old: str, new: str) -> bool:
         return False
 
 
+@_db_read
 def get_tag_group_map() -> dict[str, str]:
     """Returns {tag: group_name} for all tags that have been assigned to a group."""
     with get_conn() as conn:
         return dict(conn.execute(f"SELECT tag, group_name FROM {TBL_TAG_GROUP_MAP}").fetchall())
 
 
+@_db_write
 def set_tag_group(tag: str, group_name: str | None):
     with get_conn() as conn:
         conn.execute(f"DELETE FROM {TBL_TAG_GROUP_MAP} WHERE tag = ?", [tag])
@@ -648,6 +706,7 @@ def set_tag_group(tag: str, group_name: str | None):
             )
 
 
+@_db_read
 def get_tag_colors() -> dict[str, str]:
     """Returns {tag: hex_color} for all tags that have a color assigned."""
     with get_conn() as conn:
@@ -658,6 +717,7 @@ def get_tag_colors() -> dict[str, str]:
         )
 
 
+@_db_write
 def set_tag_color(tag: str, color: str | None):
     """Upsert the hex color for a tag; None/empty removes it."""
     color = (color or "").strip() or None
@@ -669,6 +729,7 @@ def set_tag_color(tag: str, color: str | None):
             )
 
 
+@_db_write
 def rename_tag(old: str, new: str) -> bool:
     """Rename a tag everywhere it is used. Returns False if the new name already exists."""
     new = (new or "").strip()
@@ -693,6 +754,7 @@ def rename_tag(old: str, new: str) -> bool:
     return True
 
 
+@_db_write
 def delete_tag(tag: str):
     """Remove a tag from all stocks and from every metadata table."""
     with get_conn() as conn:
@@ -701,6 +763,7 @@ def delete_tag(tag: str):
         conn.execute(f"DELETE FROM {TBL_TAG_META}      WHERE tag = ?", [tag])
 
 
+@_db_read
 def get_ticker_meta() -> dict[str, tuple]:
     """All stored metadata keyed by ticker: (name, exchange, currency). Populated by
     the Names editor and/or the populate_names.py enrichment script. The app reads
@@ -712,6 +775,19 @@ def get_ticker_meta() -> dict[str, tuple]:
     return {t: (n, e, c) for t, n, e, c in rows}
 
 
+@_db_read
+def get_ticker_name_rows() -> list[tuple[str, str]]:
+    """(ticker, display name) for every distinct ticker across all watchlists."""
+    with get_conn() as conn:
+        return conn.execute(f"""
+            SELECT DISTINCT i.ticker, COALESCE(n.name, i.ticker) AS display_name
+            FROM {TBL_ITEMS} i
+            LEFT JOIN {TBL_TICKER_NAMES} n ON n.ticker = i.ticker
+            ORDER BY i.ticker
+        """).fetchall()
+
+
+@_db_write
 def set_ticker_name(ticker: str, name: str):
     """Set (or clear, when blank) the manual display name, preserving exchange/currency."""
     name = (name or "").strip() or None
@@ -779,12 +855,61 @@ st.markdown(
     div[data-baseweb="popover"] li[role="option"]:hover {
         background-color: #e8f0fb !important;
     }
-    /* Sidebar buttons styled as left-aligned menu items */
-    [data-testid="stSidebar"] .stButton button {
-        justify-content: flex-start;
-        text-align: left;
-        border: none;
-        box-shadow: none;
+    /* Sidebar menu (same look as the Monthly Calc app): borderless groups, flat items */
+    section[data-testid="stSidebar"] [data-testid="stExpander"],
+    section[data-testid="stSidebar"] [data-testid="stExpander"] details,
+    section[data-testid="stSidebar"] [data-testid="stExpander"] > div {
+        border: none !important;
+        box-shadow: none !important;
+        background: transparent !important;
+        padding: 0 !important;
+    }
+    section[data-testid="stSidebar"] [data-testid="stExpander"] { margin-bottom: 0.25rem; }
+    section[data-testid="stSidebar"] [data-testid="stExpander"] summary {
+        padding: 0.35rem 0.25rem !important;
+        font-weight: 600;
+        font-size: 0.95rem;
+    }
+    section[data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
+        padding: 0 !important;
+    }
+    section[data-testid="stSidebar"] .stButton { margin-bottom: 0 !important; }
+    section[data-testid="stSidebar"] .stButton > button {
+        background: transparent !important;
+        border: none !important;
+        box-shadow: none !important;
+        outline: none !important;
+        padding: 0.3rem 0.5rem !important;
+        min-height: 0 !important;
+        line-height: 1.2 !important;
+        font-weight: 400 !important;
+        color: inherit !important;
+        width: 100% !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        gap: 0.6rem;
+    }
+    section[data-testid="stSidebar"] .stButton > button:hover,
+    section[data-testid="stSidebar"] .stButton > button:focus,
+    section[data-testid="stSidebar"] .stButton > button:active {
+        background: transparent !important;
+        box-shadow: none !important;
+        outline: none !important;
+        color: inherit !important;
+    }
+    section[data-testid="stSidebar"] .stButton > button > div,
+    section[data-testid="stSidebar"] .stButton > button p {
+        font-weight: inherit !important;
+        font-size: 0.9rem !important;
+        margin: 0 !important;
+        text-align: left !important;
+        justify-content: flex-start !important;
+    }
+    /* Active page: bolder text, no box */
+    section[data-testid="stSidebar"] .stButton > button[kind="primary"] {
+        font-weight: 700 !important;
     }
     /* Nudge the news filter down so its top edge aligns with the table's top edge
        (the dataframe starts slightly lower than the top of its column). */
@@ -1665,7 +1790,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                             if add_item(target_list, pending["ticker"]):
                                 st.success(f"Added {pending['ticker']} to “{target_list}”.")
                                 st.session_state.pop("pending_add", None)
-                                st.cache_data.clear()
                                 st.rerun()
                             else:
                                 st.error(f"{pending['ticker']} is already in “{target_list}”.")
@@ -1734,7 +1858,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                         else:
                             st.error(f"Tag \"{name_clean}\" already exists.")
                     if saved:
-                        st.cache_data.clear()
                         st.rerun()
                     elif new_tag_name.strip() == sel_tag:
                         st.success("Saved.")
@@ -1743,7 +1866,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                              disabled=sel_tag not in tc,
                              help="Remove the colour assignment for this tag"):
                     set_tag_color(sel_tag, None)
-                    st.cache_data.clear()
                     st.rerun()
             with c_del:
                 if st.button("Delete tag", key="tag_edit_del"):
@@ -1757,7 +1879,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                     if st.button("Yes, delete", type="primary", key="tag_edit_del_yes"):
                         delete_tag(sel_tag)
                         st.session_state.pop("_tag_del_pending", None)
-                        st.cache_data.clear()
                         st.rerun()
                 with cn:
                     if st.button("Cancel", key="tag_edit_del_no"):
@@ -1886,7 +2007,7 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                               "Yahoo usually blocks this — run populate_names.py locally instead."):
                 with st.spinner("Fetching from Yahoo…"):
                     summary = enrich_ticker_meta(get_conn())
-                st.cache_data.clear()
+                invalidate_db_reads()
                 st.success(
                     f"Processed {summary['processed']} ticker(s): "
                     f"added {summary['added']}, failed {len(summary['failed'])}."
@@ -1925,7 +2046,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
                     if new != current.get(r["Ticker"], ""):
                         set_ticker_name(r["Ticker"], new)
                         changed += 1
-                st.cache_data.clear()
                 st.success(f"Saved {changed} change(s).")
                 st.rerun()
 
@@ -1940,7 +2060,6 @@ def render_edit_screen(watchlists: dict[str, list[str]]):
             if st.button("Remove stock", type="primary"):
                 delete_item(del_list, del_ticker)
                 st.success(f"Removed {del_ticker} from “{del_list}”.")
-                st.cache_data.clear()
                 st.rerun()
 
     # ── Delete a whole watchlist ───────────────────────────────────────────────
@@ -1976,12 +2095,17 @@ def render_refresh_screen():
 
     st.divider()
     if st.button("🔄 Refresh now", type="primary"):
-        st.cache_data.clear()
+        fetch_quotes.clear()
+        _batch_prices.clear()
+        _recent_ohlc.clear()
+        fetch_news.clear()
+        invalidate_db_reads()
         st.toast("Quotes refreshed.")
 
 
 # ── Performance Comparison ──────────────────────────────────────────────────────
 
+@_db_read
 def get_perf_presets() -> dict[str, dict]:
     with get_conn() as conn:
         rows = conn.execute(f"SELECT name, tickers, main_ticker FROM {TBL_PERF_PRESETS} ORDER BY name").fetchall()
@@ -1991,6 +2115,7 @@ def get_perf_presets() -> dict[str, dict]:
     }
 
 
+@_db_write
 def save_perf_preset(name: str, tickers: list[str], main_ticker: str | None = None):
     with get_conn() as conn:
         conn.execute(
@@ -2002,12 +2127,14 @@ def save_perf_preset(name: str, tickers: list[str], main_ticker: str | None = No
         )
 
 
+@_db_write
 def delete_perf_preset(name: str):
     with get_conn() as conn:
         conn.execute(f"DELETE FROM {TBL_PERF_PRESETS} WHERE name = ?", [name])
 
 
 # ── Filter presets (saved filter/grouping configurations per monitor view) ──────
+@_db_read
 def get_filter_presets(scope: str) -> dict[str, dict]:
     with get_conn() as conn:
         rows = conn.execute(
@@ -2023,6 +2150,7 @@ def get_filter_presets(scope: str) -> dict[str, dict]:
     return out
 
 
+@_db_write
 def save_filter_preset(scope: str, name: str, settings: dict):
     with get_conn() as conn:
         conn.execute(
@@ -2034,6 +2162,7 @@ def save_filter_preset(scope: str, name: str, settings: dict):
         )
 
 
+@_db_write
 def delete_filter_preset(scope: str, name: str):
     with get_conn() as conn:
         conn.execute(
@@ -2339,13 +2468,7 @@ def render_performance_page():
     st.title("📊 Performance Comparison")
 
     # ── Ticker selector ───────────────────────────────────────────────────────
-    with get_conn() as conn:
-        rows = conn.execute(f"""
-            SELECT DISTINCT i.ticker, COALESCE(n.name, i.ticker) AS display_name
-            FROM {TBL_ITEMS} i
-            LEFT JOIN {TBL_TICKER_NAMES} n ON n.ticker = i.ticker
-            ORDER BY i.ticker
-        """).fetchall()
+    rows = get_ticker_name_rows()
 
     if not rows:
         st.info("No tickers found in your watchlists. Add some stocks first.")
@@ -2986,13 +3109,7 @@ returns × √periods-per-year) to get a return-per-unit-of-risk ratio. We sugge
 
     # ── Ticker selection ──────────────────────────────────────────────────────
     # ── Ticker selection (mirrors the Performance tab, split by axis) ─────────
-    with get_conn() as conn:
-        rows = conn.execute(f"""
-            SELECT DISTINCT i.ticker, COALESCE(n.name, i.ticker) AS display_name
-            FROM {TBL_ITEMS} i
-            LEFT JOIN {TBL_TICKER_NAMES} n ON n.ticker = i.ticker
-            ORDER BY i.ticker
-        """).fetchall()
+    rows = get_ticker_name_rows()
     if not rows:
         st.info("No tickers found in your watchlists. Add some stocks first.")
         return
@@ -3295,7 +3412,8 @@ def _make_monitor_page(list_name: str):
         if auto:
             @st.fragment(run_every=f"{interval}s")
             def _live():
-                st.cache_data.clear()
+                fetch_quotes.clear()
+                _batch_prices.clear()
                 render_monitor(list_name, watchlists)
             _live()
         else:
@@ -3430,13 +3548,7 @@ def render_levels_page():
         "buy/sell targets, stops — with a note per level and a general comment per stock."
     )
 
-    with get_conn() as conn:
-        rows = conn.execute(f"""
-            SELECT DISTINCT i.ticker, COALESCE(n.name, i.ticker) AS display_name
-            FROM {TBL_ITEMS} i
-            LEFT JOIN {TBL_TICKER_NAMES} n ON n.ticker = i.ticker
-            ORDER BY i.ticker
-        """).fetchall()
+    rows = get_ticker_name_rows()
     if not rows:
         st.info("No tickers found in your watchlists. Add some stocks first.")
         return
@@ -3695,7 +3807,7 @@ def render_levels_page():
                     placeholder="All types", key="levels_overview_filter",
                 )
             with c_grp:
-                group = st.checkbox("Group by type", key="levels_overview_group")
+                group = st.checkbox("Group by type", value=True, key="levels_overview_group")
 
             st.caption(
                 "Click a **Level** to open monthly / weekly / daily charts with your "
@@ -3797,9 +3909,29 @@ if _chart_tkr:
     _render_level_charts(_chart_tkr, _nm, get_levels(_chart_tkr))
     st.stop()
 
-nav = st.navigation({
+_NAV_GROUPS = {
     "Watchlists": watchlist_pages,
     "Analysis": analysis_pages,
     "Settings": settings_pages,
-})
+}
+# Routing stays with st.navigation (URLs, reloads and the ?lvldismiss links keep
+# working); only its built-in menu is hidden in favour of the grouped one below.
+nav = st.navigation(_NAV_GROUPS, position="hidden")
+
+with st.sidebar:
+    st.markdown("### Navigation")
+    for group_name, pages in _NAV_GROUPS.items():
+        # Constant expanded=True: user collapse/expand toggles stick across reruns.
+        with st.expander(group_name, expanded=True):
+            for page in pages:
+                is_active = page.url_path == nav.url_path
+                if st.button(
+                    page.title,
+                    icon=page.icon,
+                    key=f"nav_{page.url_path or 'home'}",
+                    type="primary" if is_active else "secondary",
+                    width="stretch",
+                ) and not is_active:
+                    st.switch_page(page)
+
 nav.run()
