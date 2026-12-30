@@ -871,7 +871,7 @@ st.markdown(
         font-size: 0.95rem;
     }
     section[data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
-        padding: 0 !important;
+        padding: 0.45rem 0 0 0 !important;
     }
     section[data-testid="stSidebar"] .stButton { margin-bottom: 0 !important; }
     section[data-testid="stSidebar"] .stButton > button {
@@ -910,6 +910,20 @@ st.markdown(
     /* Active page: bolder text, no box */
     section[data-testid="stSidebar"] .stButton > button[kind="primary"] {
         font-weight: 700 !important;
+    }
+    @media (max-width: 640px) {
+        section[data-testid="stSidebar"] [data-testid="stExpander"] summary,
+        section[data-testid="stSidebar"] [data-testid="stExpander"] summary p {
+            font-size: 1.1rem !important;
+        }
+        section[data-testid="stSidebar"] .stButton > button {
+            padding: 0.45rem 0.5rem !important;
+        }
+        section[data-testid="stSidebar"] .stButton > button > div,
+        section[data-testid="stSidebar"] .stButton > button p,
+        section[data-testid="stSidebar"] .stButton > button span {
+            font-size: 1.1rem !important;
+        }
     }
     /* Nudge the news filter down so its top edge aligns with the table's top edge
        (the dataframe starts slightly lower than the top of its column). */
