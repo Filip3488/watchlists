@@ -3504,40 +3504,165 @@ def _candle_fig(df: pd.DataFrame, title: str, levels: list[float], height: int):
     return fig
 
 
-def _render_level_charts(ticker: str, name: str, levels: list[dict]):
-    """Pop-up body: monthly + weekly side by side, daily full width below."""
-    st.markdown(f"### {name} · `{ticker}`")
+@st.cache_resource(ttl=3600, max_entries=64, show_spinner=False)
+def _level_figs(ticker: str, lv_prices: tuple[float, ...]):
+    """(monthly, weekly, daily) figures, or None without history. cache_resource
+    hands back the same objects (no pickling copy); st.plotly_chart doesn't mutate
+    them. Keyed by the level prices so editing a level rebuilds only that stock."""
+    daily = _fetch_ohlc(ticker)
+    if daily.empty:
+        return None
+    lv = list(lv_prices)
+    monthly = _resample_ohlc(daily, "ME")               # full history
+    weekly = _resample_ohlc(daily, "W-FRI").tail(260)   # ≈ 5 years
+    daily_v = daily.tail(252)                           # ≈ 1 year
+    return (
+        _candle_fig(monthly, "Monthly · full history", lv, 340),
+        _candle_fig(weekly, "Weekly · ≈5y", lv, 340),
+        _candle_fig(daily_v, "Daily · ≈1y", lv, 420),
+    )
+
+
+def _render_level_chart_figs(ticker: str, levels: list[dict], key_prefix: str = ""):
+    """Monthly + weekly side by side, daily full width below."""
     try:
         import plotly.graph_objects as go  # noqa: F401
     except ModuleNotFoundError:
         st.warning("Install `plotly` to see the interactive log-scale charts.")
         return
+    lv_prices = tuple(sorted(float(lv["price"]) for lv in levels if lv.get("price")))
     with st.spinner("Fetching price history…"):
-        daily = _fetch_ohlc(ticker)
-    if daily.empty:
+        figs = _level_figs(ticker, lv_prices)
+    if figs is None:
         st.warning(f"No price history available for {ticker}.")
         return
-
-    lv_prices = [float(lv["price"]) for lv in levels if lv.get("price")]
-    monthly = _resample_ohlc(daily, "ME")               # full history
-    weekly = _resample_ohlc(daily, "W-FRI").tail(260)   # ≈ 5 years
-    daily_v = daily.tail(252)                           # ≈ 1 year
-
     st.caption(
         ("Dashed blue lines mark your recorded levels. " if lv_prices
          else "No levels recorded for this stock yet. ")
         + "Y-axis is log-scaled; drag to zoom."
     )
-
+    m_fig, w_fig, d_fig = figs
     c1, c2 = st.columns(2)
     with c1:
-        st.plotly_chart(_candle_fig(monthly, "Monthly · full history", lv_prices, 340),
-                        use_container_width=True)
+        st.plotly_chart(m_fig, use_container_width=True, key=f"{key_prefix}m_{ticker}")
     with c2:
-        st.plotly_chart(_candle_fig(weekly, "Weekly · ≈5y", lv_prices, 340),
-                        use_container_width=True)
-    st.plotly_chart(_candle_fig(daily_v, "Daily · ≈1y", lv_prices, 420),
-                    use_container_width=True)
+        st.plotly_chart(w_fig, use_container_width=True, key=f"{key_prefix}w_{ticker}")
+    st.plotly_chart(d_fig, use_container_width=True, key=f"{key_prefix}d_{ticker}")
+
+
+def _render_level_charts(ticker: str, name: str, levels: list[dict]):
+    """Standalone chart view (?lvlchart=…)."""
+    st.markdown(f"### {name} · `{ticker}`")
+    _render_level_chart_figs(ticker, levels)
+
+
+def _md_inline(s) -> str:
+    """Escape user text for an expander label (markdown + colour directives)."""
+    s = " ".join(str(s or "").split())
+    return re.sub(r"([\\`*_\[\]{}<>#|~:$])", r"\\\1", s)
+
+
+def _short(s: str, n: int = 60) -> str:
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+_LVLG_OPEN = "_lvlg_open"
+
+
+def _lvlg_remember(key: str):
+    st.session_state[_LVLG_OPEN][key] = bool(st.session_state.get(key))
+
+
+def _lvlg_expander(label: str, key: str, default: bool):
+    """Lazy expander whose open state survives label changes (Streamlit derives the
+    widget identity from the label, and ours carry live prices)."""
+    state = st.session_state.setdefault(_LVLG_OPEN, {})
+    return st.expander(label, expanded=state.get(key, default), key=key,
+                       on_change=_lvlg_remember, args=(key,))
+
+
+@st.fragment
+def _render_levels_grouped(name_map: dict[str, str]):
+    """Overview as type groups → one expander per level; charts render only when
+    an entry is open. A fragment, so toggling an expander reruns just this tab."""
+    levels_map = get_levels_map()
+    notes_map = get_stock_notes_map()
+    recorded = sorted(set(levels_map) | set(notes_map))
+    if not recorded:
+        st.info("Nothing recorded yet. Add levels or a comment in the first tab.")
+        return
+    with st.spinner("Fetching current prices…"):
+        quotes = fetch_quotes(recorded)
+    price_map = dict(zip(quotes["Ticker"], quotes["Price"]))
+    meta = get_ticker_meta()
+
+    entries: dict[str, list[dict]] = {}
+    for t in recorded:
+        cur = price_map.get(t)
+        cur = None if cur is None or pd.isna(cur) else float(cur)
+        for lv in levels_map.get(t) or [None]:
+            entries.setdefault(lv["level_type"] if lv else "", []).append({
+                "ticker": t, "level": lv, "cur": cur,
+                "dist": ((lv["price"] - cur) / cur * 100) if (lv and cur) else None,
+            })
+
+    type_order = [t for t in get_level_types() if t in entries]
+    type_order += [t for t in entries if t and t not in type_order]
+    sel_types = st.multiselect(
+        "Filter by type", options=type_order,
+        placeholder="All types", key="levels_grouped_filter",
+    )
+    shown = [t for t in type_order if not sel_types or t in sel_types]
+    if not sel_types and "" in entries:
+        shown.append("")
+    st.caption(
+        "Expand a group or an entry independently; an entry's charts load only "
+        "when it's open. Distance: green = level above the current price, red = below."
+    )
+
+    for typ in shown:
+        items = entries[typ]
+        g_slug = _slug(typ or "no-type")
+        grp = _lvlg_expander(
+            f"**{_md_inline(typ) or '(no type)'}** · {len(items)}",
+            key=f"lvlg_grp_{g_slug}", default=True,
+        )
+        if not grp.open:
+            continue
+        with grp:
+            for e in items:
+                t, lv, cur = e["ticker"], e["level"], e["cur"]
+                name = name_map.get(t, t)
+                comment = notes_map.get(t, "")
+                parts = [f"**{_md_inline(t)}**"]
+                if name != t:
+                    parts.append(_md_inline(_short(name, 40)))
+                if lv:
+                    parts.append(f"Level **{lv['price']:.2f}**")
+                parts.append(f"Now {cur:.2f}" if cur is not None else "Now —")
+                if e["dist"] is not None:
+                    color = "green" if e["dist"] >= 0 else "red"
+                    parts.append(f":{color}[**{e['dist']:+.2f}%**]")
+                if lv and lv["note"]:
+                    parts.append(f"*{_md_inline(_short(lv['note']))}*")
+                if comment:
+                    parts.append("💬 " + _md_inline(_short(comment, 40)))
+                ent_key = f"lvlg_ent_{lv['id']}" if lv else f"lvlg_ent_c_{_slug(t)}"
+                ent = _lvlg_expander(" · ".join(parts), key=ent_key, default=False)
+                if not ent.open:
+                    continue
+                with ent:
+                    if lv and lv["note"]:
+                        st.markdown(f"**Note:** {_md_inline(lv['note'])}")
+                    if comment:
+                        st.markdown(f"**Comment:** {_md_inline(comment)}")
+                    st.link_button(
+                        "Open on TradingView ↗",
+                        tradingview_url(t, meta.get(t, ("", "", ""))[1] or ""),
+                    )
+                    _render_level_chart_figs(t, levels_map.get(t, []),
+                                             key_prefix=f"{ent_key}_")
 
 
 # ── Stock levels page ────────────────────────────────────────────────────────
@@ -3568,8 +3693,8 @@ def render_levels_page():
         return
     name_map = {t: name for t, name in rows}
 
-    tab_edit, tab_overview, tab_types = st.tabs(
-        ["✏️ Create / edit", "📋 Overview", "⚙️ Types"]
+    tab_edit, tab_overview, tab_grouped, tab_types = st.tabs(
+        ["✏️ Create / edit", "📋 Overview", "🗂️ Overview (grouped)", "⚙️ Types"]
     )
 
     # ── Create / edit a single stock ──────────────────────────────────────────
@@ -3855,6 +3980,9 @@ def render_levels_page():
                 "positive (green) = above."
             )
 
+
+    with tab_grouped:
+        _render_levels_grouped(name_map)
 
     # ── Maintain the level types ───────────────────────────────────────────────
     with tab_types:
